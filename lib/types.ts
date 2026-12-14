@@ -104,6 +104,14 @@ export interface Storybook {
   pages: StoryPage[];
 }
 
+export interface TeacherChatMessage {
+  id: string;
+  profileId: string;
+  role: 'child' | 'teacher';
+  text: string;
+  timestamp: string;
+}
+
 export type ScreenState =
   | 'auth'
   | 'map'

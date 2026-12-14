@@ -35,11 +35,18 @@ export function createGeminiServerClient(apiKey: string): GoogleGenAI {
   });
 }
 
+export interface LiveTurnHistoryItem {
+  role: 'child' | 'teacher';
+  text: string;
+  timestamp?: string;
+}
+
 export interface TeacherInstructionOptions {
   mode: 'read_aloud' | 'conversation';
   childName?: string;
   screenContext?: string;
   slowRate?: boolean;
+  recentHistory?: LiveTurnHistoryItem[];
 }
 
 export function buildTeacherSystemInstruction({
@@ -47,6 +54,7 @@ export function buildTeacherSystemInstruction({
   childName,
   screenContext,
   slowRate = false,
+  recentHistory,
 }: TeacherInstructionOptions): string {
   const cleanChildName = childName?.trim();
   const cleanContext = screenContext?.trim();
@@ -64,6 +72,14 @@ export function buildTeacherSystemInstruction({
     ].join(' ');
   }
 
+  const historyLines = (recentHistory || [])
+    .slice(-14)
+    .filter((item) => item && typeof item.text === 'string' && item.text.trim().length > 0)
+    .map((item) => {
+      const speaker = item.role === 'child' ? cleanChildName || 'Criança' : 'Professora Bia';
+      return `- ${speaker}: ${item.text.trim()}`;
+    });
+
   return [
     'Você é a Professora Bia, uma professora de educação infantil brasileira super animada, carinhosa, paciente e acolhedora do aplicativo educativo "Aprendiz Kids".',
     'Converse sempre em português do Brasil (pt-BR) com uma voz feminina doce, alegre e cheia de entusiasmo para crianças de 4 a 7 anos.',
@@ -73,8 +89,46 @@ export function buildTeacherSystemInstruction({
     cleanContext
       ? `Contexto atual da atividade no aplicativo: ${cleanContext}.`
       : 'Ajude a criança com letras, vogais, consoantes, sílabas, fonemas e historinhas.',
+    historyLines.length > 0
+      ? `Memória da conversa anterior com ${cleanChildName || 'a criança'} (use estas mensagens para lembrar naturalmente do que vocês já conversaram antes nesta sessão ou em acessos anteriores):\n${historyLines.join('\n')}`
+      : '',
     'Mantenha suas respostas curtas, lúdicas, fáceis de entender e estimulantes (1 a 3 frases alegres por turno), sempre celebrando o esforço da criança e convidando-a a participar ou pronunciar os sons das letras.',
-  ].join(' ');
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+export function buildNormalizedGeminiTurns(
+  history?: LiveTurnHistoryItem[],
+  mustEndWithModel: boolean = false
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const merged: Array<{ role: 'user' | 'model'; text: string }> = [];
+
+  for (const item of (history || []).slice(-14)) {
+    const clean = item?.text?.trim();
+    if (!clean) continue;
+    const role: 'user' | 'model' = item.role === 'child' ? 'user' : 'model';
+
+    if (merged.length === 0 && role === 'model') {
+      continue;
+    }
+
+    const last = merged[merged.length - 1];
+    if (last && last.role === role) {
+      last.text = `${last.text}\n${clean}`;
+    } else {
+      merged.push({ role, text: clean });
+    }
+  }
+
+  if (mustEndWithModel && merged.length > 0 && merged[merged.length - 1].role === 'user') {
+    merged.pop();
+  }
+
+  return merged.map((turn) => ({
+    role: turn.role,
+    parts: [{ text: turn.text }],
+  }));
 }
 
 export function buildWavBufferFromPcm(
@@ -378,6 +432,7 @@ export async function connectInteractiveLiveSession(params: {
   childName?: string;
   screenContext?: string;
   voiceName?: LiveFemaleVoice;
+  history?: LiveTurnHistoryItem[];
   callbacks: LiveBridgeCallbacks;
 }): Promise<{ session: Session; voiceName: LiveFemaleVoice }> {
   const ai = createGeminiServerClient(params.apiKey);
@@ -389,6 +444,7 @@ export async function connectInteractiveLiveSession(params: {
     mode: 'conversation',
     childName: params.childName,
     screenContext: params.screenContext,
+    recentHistory: params.history,
   });
 
   let lastErr: unknown = null;
@@ -488,11 +544,6 @@ export async function connectInteractiveLiveSession(params: {
     : new Error('Não foi possível conectar à Gemini Live API.');
 }
 
-export interface LiveTurnHistoryItem {
-  role: 'child' | 'teacher';
-  text: string;
-}
-
 export interface LiveTurnResult {
   audioBase64: string;
   mimeType: string;
@@ -517,6 +568,7 @@ async function runSingleLiveConversationTurn(params: {
     mode: 'conversation',
     childName: params.childName,
     screenContext: params.screenContext,
+    recentHistory: params.history,
   });
 
   return new Promise<LiveTurnResult>((resolve, reject) => {
@@ -657,14 +709,11 @@ async function runSingleLiveConversationTurn(params: {
         }
         sessionRef = session;
 
-        // Reenvia histórico recente para manter continuidade da conversa
-        const historyTurns = (params.history || [])
-          .slice(-6)
-          .filter((item) => item.text.trim().length > 0)
-          .map((item) => ({
-            role: item.role === 'child' ? ('user' as const) : ('model' as const),
-            parts: [{ text: item.text.trim() }],
-          }));
+        // Reenvia histórico recente normalizado para manter continuidade da conversa
+        const historyTurns = buildNormalizedGeminiTurns(
+          params.history,
+          params.action !== 'audio'
+        );
 
         if (params.action === 'audio' && params.audioBase64Pcm16k) {
           if (historyTurns.length > 0) {

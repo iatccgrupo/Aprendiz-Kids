@@ -22,6 +22,11 @@ import {
 } from '../lib/game-data';
 import { buildPrimeiroAnoUnlockSpeech } from '../lib/sound';
 import { isPhonemeAnswerCorrect, normalizePhonemeString } from '../lib/utils';
+import { mergeTeacherChatMessages } from '../lib/supabase/service';
+import {
+  buildNormalizedGeminiTurns,
+  buildTeacherSystemInstruction,
+} from '../lib/live-server';
 
 test('Estrutura Geral das Fases 1 a 5 (A, E, I, O, U)', () => {
   const level1Phases = INITIAL_LEVELS[0].phases;
@@ -245,6 +250,74 @@ test('AVATAR_OPTIONS inclui as opções de Unicórnio e Bola', () => {
   assert.ok(ball);
   assert.equal(ball.emoji, '⚽');
   assert.equal(ball.name, 'Bola');
+});
+
+test('Histórico do chat "Falar com a Professora" isola mensagens por profileId, ordena e deduplica', () => {
+  const mergedProfileA = mergeTeacherChatMessages(
+    'child-a',
+    [
+      {
+        id: 'm2',
+        profileId: 'child-a',
+        role: 'teacher',
+        text: 'Oi Ana! Vamos brincar com a letra I!',
+        timestamp: '2026-12-14T10:02:00.000Z',
+      },
+      {
+        id: 'm-other',
+        profileId: 'child-b',
+        role: 'child',
+        text: 'Mensagem de outro perfil não deve vazar',
+        timestamp: '2026-12-14T10:03:00.000Z',
+      },
+    ],
+    [
+      {
+        id: 'm1',
+        profileId: 'child-a',
+        role: 'child',
+        text: 'Oi Professora Bia!',
+        timestamp: '2026-12-14T10:01:00.000Z',
+      },
+      {
+        id: 'm2',
+        profileId: 'child-a',
+        role: 'teacher',
+        text: 'Oi Ana! Vamos brincar com a letra I!',
+        timestamp: '2026-12-14T10:02:00.000Z',
+      },
+    ]
+  );
+
+  assert.equal(mergedProfileA.length, 2);
+  assert.equal(mergedProfileA[0].id, 'm1');
+  assert.equal(mergedProfileA[1].id, 'm2');
+  assert.ok(mergedProfileA.every((m) => m.profileId === 'child-a'));
+});
+
+test('Contexto enviado ao Gemini inclui histórico anterior e normaliza turnos alternados', () => {
+  const history = [
+    { role: 'teacher' as const, text: 'Olá Sofia! Tudo bem?' },
+    { role: 'child' as const, text: 'Estou treinando a letra A!' },
+    { role: 'child' as const, text: 'A de Abelha!' },
+    { role: 'teacher' as const, text: 'Isso mesmo, Abelha começa com A!' },
+  ];
+
+  const instruction = buildTeacherSystemInstruction({
+    mode: 'conversation',
+    childName: 'Sofia',
+    screenContext: 'Na Trilha de Fases',
+    recentHistory: history,
+  });
+
+  assert.match(instruction, /Estou treinando a letra A!/);
+  assert.match(instruction, /Abelha começa com A!/);
+
+  const turns = buildNormalizedGeminiTurns(history, true);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].role, 'user');
+  assert.match(turns[0].parts[0].text, /A de Abelha!/);
+  assert.equal(turns[1].role, 'model');
 });
 
 

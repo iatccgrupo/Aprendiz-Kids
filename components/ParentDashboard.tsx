@@ -405,6 +405,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
                 { name: 'game_progress', desc: 'Fases, estrelas e status da trilha' },
                 { name: 'medals_unlocked', desc: 'Medalhas e conquistas desbloqueadas' },
                 { name: 'activity_logs', desc: 'Histórico pedagógico de fonemas e acertos' },
+                { name: 'teacher_chat_messages', desc: 'Histórico do chat com a Professora por perfil' },
               ].map((table) => (
                 <div
                   key={table.name}

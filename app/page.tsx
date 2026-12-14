@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { Navbar } from '@/components/Navbar';
 import { AuthScreen } from '@/components/AuthScreen';
 import { TrailMapScreen } from '@/components/TrailMapScreen';
@@ -19,6 +19,7 @@ import {
   ActivityOption,
   Medal,
   Storybook,
+  TeacherChatMessage,
 } from '@/lib/types';
 import {
   INITIAL_LEVELS,
@@ -49,6 +50,12 @@ import {
   saveInitialProgressForChildToSupabase,
   unlockPrimeiroAnoInSupabase,
   saveLocalAccountWorkspace,
+  loadAllLocalTeacherChatHistory,
+  loadLocalTeacherChatHistory,
+  mergeTeacherChatMessages,
+  saveLocalTeacherChatHistory,
+  saveTeacherChatMessageToSupabase,
+  syncTeacherChatHistoryWithSupabase,
   isUuid,
   RestoredWorkspace,
 } from '@/lib/supabase/service';
@@ -165,13 +172,101 @@ export default function HomePage() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [isLiveVoiceOpen, setIsLiveVoiceOpen] = useState(false);
 
+  // Per-profile teacher chat history state (persisted in localStorage + Supabase)
+  const [chatHistoryByProfile, setChatHistoryByProfile] = useState<
+    Record<string, TeacherChatMessage[]>
+  >(() => {
+    if (typeof window === 'undefined') return {};
+    return loadAllLocalTeacherChatHistory();
+  });
+
   const activeChildProfile = hasMounted ? childProfile : null;
   const activeLevels = hasMounted ? levels : INITIAL_LEVELS;
   const activeMedals = hasMounted ? medals : INITIAL_MEDALS;
   const activeCompletedBookIds = hasMounted ? completedBookIds : [];
   const activeCustomBooks = hasMounted ? customBooks : [];
+  const activeChildProfileId = activeChildProfile?.id || '';
+  const activeTeacherChatHistory =
+    hasMounted && activeChildProfileId
+      ? chatHistoryByProfile[activeChildProfileId] || []
+      : [];
   const isAuthenticatedForLiveVoice =
     Boolean(activeChildProfile) && currentScreen !== 'auth';
+
+  // Sincroniza histórico do chat da Professora com o localStorage e Supabase ao montar ou trocar de perfil
+  useEffect(() => {
+    if (!activeChildProfileId) return;
+    let cancelled = false;
+    const localSnapshot = loadLocalTeacherChatHistory(activeChildProfileId);
+
+    void syncTeacherChatHistoryWithSupabase(activeChildProfileId, localSnapshot).then(
+      (synced) => {
+        if (cancelled || synced.length === 0) return;
+        setChatHistoryByProfile((prev) => ({
+          ...prev,
+          [activeChildProfileId]: mergeTeacherChatMessages(
+            activeChildProfileId,
+            prev[activeChildProfileId],
+            synced
+          ),
+        }));
+      }
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChildProfileId]);
+
+  const handleAppendChatMessage = useCallback((message: TeacherChatMessage) => {
+    if (!message.profileId || !message.text.trim()) return;
+
+    setChatHistoryByProfile((prev) => {
+      const merged = mergeTeacherChatMessages(
+        message.profileId,
+        prev[message.profileId],
+        [message]
+      );
+      saveLocalTeacherChatHistory(message.profileId, merged);
+
+      try {
+        const rawAcc = localStorage.getItem('aventura_parent_account');
+        if (rawAcc) {
+          const acc = JSON.parse(rawAcc) as { email?: string; name?: string; userId?: string };
+          if (acc.email) {
+            const rawChild = localStorage.getItem('aventura_child_profile');
+            const parsedChild = rawChild ? (JSON.parse(rawChild) as ChildProfile) : null;
+            const rawLevels = localStorage.getItem('aventura_levels');
+            const parsedLevels = rawLevels ? (JSON.parse(rawLevels) as LevelInfo[]) : INITIAL_LEVELS;
+            const rawMedals = localStorage.getItem('aventura_medals');
+            const parsedMedals = rawMedals ? (JSON.parse(rawMedals) as Medal[]) : INITIAL_MEDALS;
+            const rawBooks = localStorage.getItem('aventura_completed_books');
+            const parsedBooks = rawBooks ? (JSON.parse(rawBooks) as string[]) : [];
+            if (parsedChild && parsedChild.id === message.profileId) {
+              saveLocalAccountWorkspace(acc.email, {
+                parentName: acc.name,
+                parentId: acc.userId,
+                child: parsedChild,
+                levels: parsedLevels,
+                medals: parsedMedals,
+                completedBookIds: parsedBooks,
+                teacherChatHistory: merged,
+              });
+            }
+          }
+        }
+      } catch {}
+
+      return {
+        ...prev,
+        [message.profileId]: merged,
+      };
+    });
+
+    if (isUuid(message.profileId)) {
+      void saveTeacherChatMessageToSupabase(message);
+    }
+  }, []);
 
   // Calculate total stars (trail phases + completed storybooks)
   const phaseStars = activeLevels.reduce((acc, lvl) => {
@@ -193,7 +288,8 @@ export default function HomePage() {
     profile: ChildProfile | null,
     nextLevels: LevelInfo[],
     nextMedals: Medal[],
-    nextCompletedBooks: string[]
+    nextCompletedBooks: string[],
+    nextChatHistory?: TeacherChatMessage[]
   ) => {
     if (!profile) return;
     try {
@@ -205,6 +301,10 @@ export default function HomePage() {
         userId?: string;
       };
       if (!acc.email) return;
+      const resolvedChat =
+        nextChatHistory ||
+        chatHistoryByProfile[profile.id] ||
+        loadLocalTeacherChatHistory(profile.id);
       saveLocalAccountWorkspace(acc.email, {
         parentName: acc.name,
         parentId: acc.userId,
@@ -212,6 +312,7 @@ export default function HomePage() {
         levels: nextLevels,
         medals: nextMedals,
         completedBookIds: nextCompletedBooks,
+        teacherChatHistory: resolvedChat,
       });
     } catch {}
   };
@@ -286,7 +387,19 @@ export default function HomePage() {
       } catch {}
     }
 
-    persistAccountBackup(syncedProfile, nextLevels, nextMedals, nextBooks);
+    const restoredChat = mergeTeacherChatMessages(
+      syncedProfile.id,
+      loadLocalTeacherChatHistory(syncedProfile.id),
+      chatHistoryByProfile[syncedProfile.id],
+      restoredWorkspace?.teacherChatHistory
+    );
+    saveLocalTeacherChatHistory(syncedProfile.id, restoredChat);
+    setChatHistoryByProfile((prev) => ({
+      ...prev,
+      [syncedProfile.id]: restoredChat,
+    }));
+
+    persistAccountBackup(syncedProfile, nextLevels, nextMedals, nextBooks, restoredChat);
 
     if (isUuid(syncedProfile.id)) {
       void saveInitialProgressForChildToSupabase(
@@ -295,6 +408,18 @@ export default function HomePage() {
         nextMedals,
         nextBooks,
         syncedProfile
+      );
+      void syncTeacherChatHistoryWithSupabase(syncedProfile.id, restoredChat).then(
+        (syncedChat) => {
+          setChatHistoryByProfile((prev) => ({
+            ...prev,
+            [syncedProfile.id]: mergeTeacherChatMessages(
+              syncedProfile.id,
+              prev[syncedProfile.id],
+              syncedChat
+            ),
+          }));
+        }
       );
     }
 
@@ -854,6 +979,7 @@ export default function HomePage() {
       {/* Conversação por Voz em Tempo Real com a Professora Bia (somente após login) */}
       {isAuthenticatedForLiveVoice && (
         <LiveVoiceAssistant
+          key={activeChildProfile?.id || 'guest'}
           isOpen={isLiveVoiceOpen}
           onOpen={() => setIsLiveVoiceOpen(true)}
           onClose={() => setIsLiveVoiceOpen(false)}
@@ -861,6 +987,8 @@ export default function HomePage() {
           currentScreen={currentScreen}
           currentPhase={currentPhase}
           soundEnabled={soundEnabled}
+          chatHistory={activeTeacherChatHistory}
+          onAppendChatMessage={handleAppendChatMessage}
         />
       )}
 

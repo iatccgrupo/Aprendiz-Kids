@@ -4,10 +4,12 @@ import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { Session } from '@google/genai';
 import {
+  buildNormalizedGeminiTurns,
   connectInteractiveLiveSession,
   getGeminiApiKey,
   resolveLiveFemaleVoice,
 } from './lib/live-server.ts';
+import type { LiveTurnHistoryItem } from './lib/live-server.ts';
 
 const dev = process.env.NODE_ENV !== 'production';
 const hostname = '0.0.0.0';
@@ -23,6 +25,8 @@ interface ClientLiveMessage {
   childName?: string;
   screenContext?: string;
   voiceName?: string;
+  history?: LiveTurnHistoryItem[];
+  skipGreeting?: boolean;
 }
 
 function sendJsonSafe(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -64,6 +68,7 @@ app.prepare().then(() => {
         ? parsedUrl.query.context
         : undefined;
     const initialVoice = resolveLiveFemaleVoice(parsedUrl.query.voiceName);
+    const deferStart = parsedUrl.query.deferStart === '1';
 
     let liveSession: Session | null = null;
     let isConnecting = false;
@@ -84,6 +89,8 @@ app.prepare().then(() => {
       childName?: string;
       screenContext?: string;
       voiceName?: string;
+      history?: LiveTurnHistoryItem[];
+      skipGreeting?: boolean;
     }) => {
       if (isConnecting || isClosed) return;
       isConnecting = true;
@@ -101,6 +108,7 @@ app.prepare().then(() => {
           childName: opts.childName,
           screenContext: opts.screenContext,
           voiceName: resolveLiveFemaleVoice(opts.voiceName),
+          history: opts.history,
           callbacks: {
             onReady: (voiceName) => {
               sendJsonSafe(clientWs, {
@@ -161,22 +169,32 @@ app.prepare().then(() => {
 
         liveSession = session;
 
-        // Saudação calorosa inicial da Professora Bia ao conectar
-        session.sendClientContent({
-          turns: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: opts.childName
-                    ? `Cumprimente ${opts.childName} com muita alegria e entusiasmo em português do Brasil e pergunte no que vocês vão brincar e aprender agora!`
-                    : 'Cumprimente a criança com muita alegria e entusiasmo em português do Brasil e convide-a para aprender brincando com você!',
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
-        });
+        const normalizedHistoryTurns = buildNormalizedGeminiTurns(opts.history, false);
+        if (normalizedHistoryTurns.length > 0) {
+          session.sendClientContent({
+            turns: normalizedHistoryTurns,
+            turnComplete: false,
+          });
+        }
+
+        // Saudação inicial apenas quando não houver histórico prévio (ou quando solicitado)
+        if (!opts.skipGreeting && !(opts.history && opts.history.length > 0)) {
+          session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: opts.childName
+                      ? `Cumprimente ${opts.childName} com muita alegria e entusiasmo em português do Brasil e pergunte no que vocês vão brincar e aprender agora!`
+                      : 'Cumprimente a criança com muita alegria e entusiasmo em português do Brasil e convide-a para aprender brincando com você!',
+                  },
+                ],
+              },
+            ],
+            turnComplete: true,
+          });
+        }
       } catch (err: unknown) {
         const message =
           err instanceof Error
@@ -188,11 +206,13 @@ app.prepare().then(() => {
       }
     };
 
-    void startSession({
-      childName: initialChildName,
-      screenContext: initialContext,
-      voiceName: initialVoice,
-    });
+    if (!deferStart) {
+      void startSession({
+        childName: initialChildName,
+        screenContext: initialContext,
+        voiceName: initialVoice,
+      });
+    }
 
     clientWs.on('message', (raw) => {
       try {
@@ -203,6 +223,8 @@ app.prepare().then(() => {
             childName: msg.childName || initialChildName,
             screenContext: msg.screenContext || initialContext,
             voiceName: msg.voiceName || initialVoice,
+            history: Array.isArray(msg.history) ? msg.history : undefined,
+            skipGreeting: Boolean(msg.skipGreeting),
           });
           return;
         }

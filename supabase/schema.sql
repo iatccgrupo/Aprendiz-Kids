@@ -70,6 +70,18 @@ CREATE TABLE IF NOT EXISTS public.activity_logs (
 CREATE INDEX IF NOT EXISTS idx_activity_logs_child_id ON public.activity_logs(child_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON public.activity_logs(created_at);
 
+-- 5b. TABELA: teacher_chat_messages (Histórico do Chat "Falar com a Professora" por perfil)
+CREATE TABLE IF NOT EXISTS public.teacher_chat_messages (
+  id TEXT PRIMARY KEY,
+  profile_id UUID NOT NULL REFERENCES public.children(id) ON DELETE CASCADE,
+  sender TEXT NOT NULL CHECK (sender IN ('child', 'teacher')),
+  message_text TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_teacher_chat_messages_profile_id
+  ON public.teacher_chat_messages(profile_id, created_at);
+
 -- ==============================================================================
 -- 6. ROW LEVEL SECURITY (RLS) - Segurança e Privacidade dos Dados da Criança
 -- ==============================================================================
@@ -78,6 +90,7 @@ ALTER TABLE public.children ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.game_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.medals_unlocked ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.teacher_chat_messages ENABLE ROW LEVEL SECURITY;
 
 -- Políticas para profiles
 DROP POLICY IF EXISTS "Responsáveis podem visualizar o próprio perfil" ON public.profiles;
@@ -171,6 +184,25 @@ CREATE POLICY "Acesso aos logs de atividades dos filhos"
     EXISTS (
       SELECT 1 FROM public.children
       WHERE public.children.id = public.activity_logs.child_id
+      AND public.children.parent_id = auth.uid()
+    )
+  );
+
+-- Políticas para teacher_chat_messages
+DROP POLICY IF EXISTS "Acesso ao histórico do chat dos filhos" ON public.teacher_chat_messages;
+CREATE POLICY "Acesso ao histórico do chat dos filhos"
+  ON public.teacher_chat_messages FOR ALL
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.children
+      WHERE public.children.id = public.teacher_chat_messages.profile_id
+      AND public.children.parent_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.children
+      WHERE public.children.id = public.teacher_chat_messages.profile_id
       AND public.children.parent_id = auth.uid()
     )
   );

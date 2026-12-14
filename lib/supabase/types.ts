@@ -154,6 +154,29 @@ export interface Database {
           time_spent_seconds?: number;
         };
       };
+      teacher_chat_messages: {
+        Row: {
+          id: string;
+          profile_id: string;
+          sender: 'child' | 'teacher';
+          message_text: string;
+          created_at: string;
+        };
+        Insert: {
+          id: string;
+          profile_id: string;
+          sender: 'child' | 'teacher';
+          message_text: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          profile_id?: string;
+          sender?: 'child' | 'teacher';
+          message_text?: string;
+          created_at?: string;
+        };
+      };
     };
   };
 }

@@ -1,5 +1,5 @@
 import { getSupabaseClient, isSupabaseConfigured } from './client';
-import { ChildProfile, LevelInfo, Medal, Storybook } from '../types';
+import { ChildProfile, LevelInfo, Medal, Storybook, TeacherChatMessage } from '../types';
 import {
   INITIAL_LEVELS,
   INITIAL_MEDALS,
@@ -36,6 +36,7 @@ export interface RestoredWorkspace {
   levels: LevelInfo[];
   medals: Medal[];
   completedBookIds: string[];
+  teacherChatHistory?: TeacherChatMessage[];
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -490,7 +491,7 @@ export async function loadChildWorkspaceFromSupabase(
         : new Date().toLocaleDateString('pt-BR'),
     };
 
-    const [{ data: progressRows }, { data: medalRows }] = await Promise.all([
+    const [{ data: progressRows }, { data: medalRows }, restoredChatHistory] = await Promise.all([
       supabase
         .from('game_progress')
         .select('phase_id, stars_earned, status')
@@ -499,6 +500,7 @@ export async function loadChildWorkspaceFromSupabase(
         .from('medals_unlocked')
         .select('medal_id, unlocked_at')
         .eq('child_id', row.id),
+      loadTeacherChatHistoryFromSupabase(row.id),
     ]);
 
     const typedProgress = (progressRows || []) as Array<{
@@ -599,6 +601,13 @@ export async function loadChildWorkspaceFromSupabase(
       .filter((p) => p.phase_id.startsWith('book-') && p.status === 'completed')
       .map((p) => p.phase_id.replace(/^book-/, ''));
 
+    const mergedChat = mergeTeacherChatMessages(
+      row.id,
+      loadLocalTeacherChatHistory(row.id),
+      restoredChatHistory
+    );
+    saveLocalTeacherChatHistory(row.id, mergedChat);
+
     return {
       child,
       levels: reconcileLevelsWithCanonical(
@@ -608,6 +617,7 @@ export async function loadChildWorkspaceFromSupabase(
       ),
       medals: mergedMedals,
       completedBookIds,
+      teacherChatHistory: mergedChat,
     };
   } catch {
     return emptyWorkspace;
@@ -847,6 +857,7 @@ export interface SavedLocalAccountSnapshot {
   levels: LevelInfo[];
   medals: Medal[];
   completedBookIds: string[];
+  teacherChatHistory?: TeacherChatMessage[];
   updatedAt: string;
 }
 
@@ -879,6 +890,17 @@ export function saveLocalAccountWorkspace(
         }
       : null;
 
+    const existingChat = parsed[key]?.teacherChatHistory || [];
+    const childId = syncedChild?.id;
+    const mergedChat = childId
+      ? mergeTeacherChatMessages(
+          childId,
+          existingChat,
+          loadLocalTeacherChatHistory(childId),
+          snapshot.teacherChatHistory || []
+        )
+      : snapshot.teacherChatHistory || existingChat;
+
     parsed[key] = {
       ...snapshot,
       child: syncedChild,
@@ -888,6 +910,7 @@ export function saveLocalAccountWorkspace(
         unlocked,
         startedDirectlyInPrimeiroAno
       ),
+      teacherChatHistory: mergedChat,
       updatedAt: new Date().toISOString(),
     };
     localStorage.setItem(SAVED_ACCOUNTS_STORAGE_KEY, JSON.stringify(parsed));
@@ -930,6 +953,13 @@ export function loadLocalAccountWorkspace(email: string): RestoredWorkspace | nu
       }
     }
 
+    const restoredChat = mergeTeacherChatMessages(
+      entry.child.id,
+      loadLocalTeacherChatHistory(entry.child.id),
+      entry.teacherChatHistory || []
+    );
+    saveLocalTeacherChatHistory(entry.child.id, restoredChat);
+
     return {
       child: {
         ...entry.child,
@@ -946,6 +976,7 @@ export function loadLocalAccountWorkspace(email: string): RestoredWorkspace | nu
       ),
       medals: restoredMedals,
       completedBookIds: Array.isArray(entry.completedBookIds) ? entry.completedBookIds : [],
+      teacherChatHistory: restoredChat,
     };
   } catch {
     return null;
@@ -1075,6 +1106,16 @@ export function mergeRestoredWorkspaces(
       }
     : null;
 
+  const mergedChatProfileId = mergedChild?.id;
+  const mergedChatHistory = mergedChatProfileId
+    ? mergeTeacherChatMessages(
+        mergedChatProfileId,
+        primary.teacherChatHistory || [],
+        secondary.teacherChatHistory || [],
+        loadLocalTeacherChatHistory(mergedChatProfileId)
+      )
+    : [];
+
   return {
     child: mergedChild,
     levels: reconcileLevelsWithCanonical(
@@ -1084,6 +1125,7 @@ export function mergeRestoredWorkspaces(
     ),
     medals: mergedMedals,
     completedBookIds: mergedBooks,
+    teacherChatHistory: mergedChatHistory,
   };
 }
 
@@ -1210,4 +1252,263 @@ export async function saveBookCompletionToSupabase(
   });
 
   return progressSaved;
+}
+
+// 9. Persistência do Histórico de Chat "Falar com a Professora" por Perfil da Criança
+const TEACHER_CHAT_STORAGE_KEY = 'aventura_teacher_chat_history_v1';
+const TEACHER_CHAT_MAX_MESSAGES = 80;
+const TEACHER_CHAT_FALLBACK_PHASE_ID = 'teacher-chat';
+
+function isMissingTeacherChatTableError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    err.code === '42P01' ||
+    err.code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    msg.includes('teacher_chat_messages')
+  );
+}
+
+export function mergeTeacherChatMessages(
+  profileId: string,
+  ...lists: Array<TeacherChatMessage[] | undefined>
+): TeacherChatMessage[] {
+  if (!profileId) return [];
+  const deduped = new Map<string, TeacherChatMessage>();
+
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || typeof item.text !== 'string') continue;
+      const cleanText = item.text.trim();
+      if (!cleanText) continue;
+      if (item.profileId && item.profileId !== profileId) continue;
+
+      const normalized: TeacherChatMessage = {
+        id:
+          item.id ||
+          `${item.role || 'teacher'}-${item.timestamp || Date.now()}-${cleanText.slice(0, 12)}`,
+        profileId,
+        role: item.role === 'child' ? 'child' : 'teacher',
+        text: cleanText,
+        timestamp: item.timestamp || new Date().toISOString(),
+      };
+      deduped.set(normalized.id, normalized);
+    }
+  }
+
+  return Array.from(deduped.values())
+    .sort((a, b) => {
+      const timeA = Date.parse(a.timestamp);
+      const timeB = Date.parse(b.timestamp);
+      if (!Number.isNaN(timeA) && !Number.isNaN(timeB) && timeA !== timeB) {
+        return timeA - timeB;
+      }
+      return a.id.localeCompare(b.id);
+    })
+    .slice(-TEACHER_CHAT_MAX_MESSAGES);
+}
+
+export function loadAllLocalTeacherChatHistory(): Record<string, TeacherChatMessage[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(TEACHER_CHAT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, TeacherChatMessage[]>;
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const normalized: Record<string, TeacherChatMessage[]> = {};
+    for (const [profileId, list] of Object.entries(parsed)) {
+      if (!profileId) continue;
+      normalized[profileId] = mergeTeacherChatMessages(profileId, list);
+    }
+    return normalized;
+  } catch {
+    return {};
+  }
+}
+
+export function loadLocalTeacherChatHistory(profileId: string): TeacherChatMessage[] {
+  if (typeof window === 'undefined' || !profileId) return [];
+  const all = loadAllLocalTeacherChatHistory();
+  return all[profileId] || [];
+}
+
+export function saveLocalTeacherChatHistory(
+  profileId: string,
+  messages: TeacherChatMessage[]
+): void {
+  if (typeof window === 'undefined' || !profileId) return;
+  try {
+    const all = loadAllLocalTeacherChatHistory();
+    all[profileId] = mergeTeacherChatMessages(profileId, messages);
+    localStorage.setItem(TEACHER_CHAT_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export async function loadTeacherChatHistoryFromSupabase(
+  profileId: string
+): Promise<TeacherChatMessage[]> {
+  const supabase = getSupabaseClient();
+  if (!supabase || !isUuid(profileId)) return [];
+
+  try {
+    const { data, error } = await supabase
+      .from('teacher_chat_messages')
+      .select('id, profile_id, sender, message_text, created_at')
+      .eq('profile_id', profileId)
+      .order('created_at', { ascending: true })
+      .limit(TEACHER_CHAT_MAX_MESSAGES);
+
+    if (!error && Array.isArray(data)) {
+      const rows = data as Array<{
+        id: string;
+        profile_id: string;
+        sender: 'child' | 'teacher';
+        message_text: string;
+        created_at: string;
+      }>;
+      return mergeTeacherChatMessages(
+        profileId,
+        rows.map((row) => ({
+          id: row.id,
+          profileId: row.profile_id,
+          role: row.sender === 'child' ? 'child' : 'teacher',
+          text: row.message_text,
+          timestamp: row.created_at,
+        }))
+      );
+    }
+
+    if (!isMissingTeacherChatTableError(error)) {
+      return [];
+    }
+
+    // Fallback transparente usando activity_logs caso teacher_chat_messages ainda não exista no projeto Supabase
+    const { data: fallbackRows, error: fallbackError } = await supabase
+      .from('activity_logs')
+      .select('question_id, target_letter, target_word, chosen_option_letter, created_at')
+      .eq('child_id', profileId)
+      .eq('phase_id', TEACHER_CHAT_FALLBACK_PHASE_ID)
+      .order('created_at', { ascending: true })
+      .limit(TEACHER_CHAT_MAX_MESSAGES);
+
+    if (fallbackError || !Array.isArray(fallbackRows)) {
+      return [];
+    }
+
+    const typedFallback = fallbackRows as Array<{
+      question_id: string;
+      target_letter: string;
+      target_word: string;
+      chosen_option_letter: string;
+      created_at: string;
+    }>;
+
+    return mergeTeacherChatMessages(
+      profileId,
+      typedFallback.map((row) => ({
+        id: row.question_id,
+        profileId,
+        role: row.target_letter === 'child' ? 'child' : 'teacher',
+        text: row.chosen_option_letter,
+        timestamp: row.target_word || row.created_at,
+      }))
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function saveTeacherChatMessageToSupabase(
+  message: TeacherChatMessage
+): Promise<boolean> {
+  const supabase = getSupabaseClient();
+  if (!supabase || !isUuid(message.profileId) || !message.text.trim()) {
+    return false;
+  }
+
+  try {
+    const { error } = await supabase.from('teacher_chat_messages').upsert(
+      {
+        id: message.id,
+        profile_id: message.profileId,
+        sender: message.role,
+        message_text: message.text.trim(),
+        created_at: message.timestamp,
+      } as any,
+      { onConflict: 'id' }
+    );
+
+    if (!error) {
+      return true;
+    }
+
+    if (!isMissingTeacherChatTableError(error)) {
+      return false;
+    }
+
+    // Fallback transparente para activity_logs caso a tabela teacher_chat_messages não exista ainda
+    const { data: existing } = await supabase
+      .from('activity_logs')
+      .select('id')
+      .eq('child_id', message.profileId)
+      .eq('phase_id', TEACHER_CHAT_FALLBACK_PHASE_ID)
+      .eq('question_id', message.id)
+      .limit(1);
+
+    if (Array.isArray(existing) && existing.length > 0) {
+      return true;
+    }
+
+    const { error: insertError } = await supabase.from('activity_logs').insert({
+      child_id: message.profileId,
+      phase_id: TEACHER_CHAT_FALLBACK_PHASE_ID,
+      question_id: message.id,
+      target_letter: message.role,
+      target_word: message.timestamp,
+      chosen_option_letter: message.text.trim(),
+      is_correct: true,
+      time_spent_seconds: 0,
+      created_at: message.timestamp,
+    } as any);
+
+    return !insertError;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncTeacherChatHistoryWithSupabase(
+  profileId: string,
+  localMessages: TeacherChatMessage[]
+): Promise<TeacherChatMessage[]> {
+  const localNormalized = mergeTeacherChatMessages(
+    profileId,
+    loadLocalTeacherChatHistory(profileId),
+    localMessages
+  );
+
+  if (!isUuid(profileId)) {
+    saveLocalTeacherChatHistory(profileId, localNormalized);
+    return localNormalized;
+  }
+
+  const remoteMessages = await loadTeacherChatHistoryFromSupabase(profileId);
+  const remoteIds = new Set(remoteMessages.map((m) => m.id));
+  const merged = mergeTeacherChatMessages(profileId, remoteMessages, localNormalized);
+  saveLocalTeacherChatHistory(profileId, merged);
+
+  const missingRemotely = merged.filter((m) => !remoteIds.has(m.id)).slice(-30);
+  if (missingRemotely.length > 0) {
+    await Promise.allSettled(
+      missingRemotely.map((msg) => saveTeacherChatMessageToSupabase(msg))
+    );
+  }
+
+  return merged;
 }

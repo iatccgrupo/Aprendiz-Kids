@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Mic,
@@ -15,7 +15,7 @@ import {
   MessageCircleHeart,
   Square,
 } from 'lucide-react';
-import { ChildProfile, Phase, ScreenState } from '@/lib/types';
+import { ChildProfile, Phase, ScreenState, TeacherChatMessage } from '@/lib/types';
 import { stopSpeaking, playPopSound, GeminiFemaleVoice } from '@/lib/sound';
 
 interface LiveVoiceAssistantProps {
@@ -26,12 +26,42 @@ interface LiveVoiceAssistantProps {
   currentScreen: ScreenState;
   currentPhase: Phase;
   soundEnabled: boolean;
+  chatHistory: TeacherChatMessage[];
+  onAppendChatMessage: (message: TeacherChatMessage) => void;
 }
 
-interface TranscriptMessage {
+interface StreamingTurnDraft {
   id: string;
   role: 'child' | 'teacher';
   text: string;
+  timestamp: string;
+}
+
+function formatChatTimestamp(isoTimestamp?: string): string {
+  if (!isoTimestamp) return '';
+  const date = new Date(isoTimestamp);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const now = new Date();
+  const isSameDay =
+    date.getDate() === now.getDate() &&
+    date.getMonth() === now.getMonth() &&
+    date.getFullYear() === now.getFullYear();
+
+  const time = date.toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  if (isSameDay) {
+    return time;
+  }
+
+  const dayMonth = date.toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+  });
+  return `${dayMonth} · ${time}`;
 }
 
 type ConnectionState = 'idle' | 'connecting' | 'connected' | 'error';
@@ -196,6 +226,8 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
   currentScreen,
   currentPhase,
   soundEnabled,
+  chatHistory,
+  onAppendChatMessage,
 }) => {
   const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
   const connectionStateRef = useRef<ConnectionState>('idle');
@@ -210,7 +242,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
   const [isHttpSending, setIsHttpSending] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [textInput, setTextInput] = useState<string>('');
-  const [transcripts, setTranscripts] = useState<TranscriptMessage[]>([]);
+  const [streamingTurn, setStreamingTurn] = useState<StreamingTurnDraft | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const wsReadyRef = useRef<boolean>(false);
@@ -232,17 +264,59 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
   const isMicMutedRef = useRef<boolean>(false);
   const isHttpRecordingRef = useRef<boolean>(false);
   const httpRecordedChunksRef = useRef<Float32Array[]>([]);
-  const transcriptsRef = useRef<TranscriptMessage[]>([]);
+  const streamingTurnRef = useRef<StreamingTurnDraft | null>(null);
+  const chatHistoryRef = useRef<TeacherChatMessage[]>(chatHistory);
+  const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const sessionSeqRef = useRef<number>(0);
+  const prevIsOpenRef = useRef<boolean>(false);
+  const profileId = childProfile?.id || 'guest';
+
+  const displayedMessages = useMemo<TeacherChatMessage[]>(() => {
+    if (!streamingTurn) return chatHistory;
+    if (chatHistory.some((item) => item.id === streamingTurn.id)) {
+      return chatHistory;
+    }
+    return [
+      ...chatHistory,
+      {
+        id: streamingTurn.id,
+        profileId,
+        role: streamingTurn.role,
+        text: streamingTurn.text,
+        timestamp: streamingTurn.timestamp,
+      },
+    ];
+  }, [chatHistory, profileId, streamingTurn]);
+
+  const displayedMessagesRef = useRef<TeacherChatMessage[]>(displayedMessages);
 
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
   }, [isMicMuted]);
 
   useEffect(() => {
-    transcriptsRef.current = transcripts;
-  }, [transcripts]);
+    chatHistoryRef.current = chatHistory;
+  }, [chatHistory]);
+
+  useEffect(() => {
+    displayedMessagesRef.current = displayedMessages;
+  }, [displayedMessages]);
+
+  const scrollToLatestMessage = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const container = transcriptContainerRef.current;
+    if (container) {
+      if (behavior === 'auto') {
+        container.scrollTop = container.scrollHeight;
+      } else {
+        container.scrollTo({
+          top: container.scrollHeight,
+          behavior: 'smooth',
+        });
+      }
+    }
+    transcriptEndRef.current?.scrollIntoView({ behavior, block: 'end' });
+  }, []);
 
   const clearWsWatchdog = useCallback(() => {
     if (wsWatchdogRef.current !== null) {
@@ -323,10 +397,30 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
     }
   }, []);
 
+  const flushStreamingTurn = useCallback(() => {
+    const draft = streamingTurnRef.current;
+    if (!draft) return;
+    streamingTurnRef.current = null;
+    setStreamingTurn(null);
+
+    const clean = draft.text.trim();
+    if (!clean) return;
+
+    const committed: TeacherChatMessage = {
+      id: draft.id,
+      profileId,
+      role: draft.role,
+      text: clean,
+      timestamp: draft.timestamp,
+    };
+    onAppendChatMessage(committed);
+  }, [onAppendChatMessage, profileId]);
+
   const disconnectLiveSession = useCallback(() => {
     sessionSeqRef.current += 1;
     clearWsWatchdog();
     wsReadyRef.current = false;
+    flushStreamingTurn();
     stopQueuedPlayback();
     cleanupMicResources();
 
@@ -352,42 +446,63 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
     updateConnectionState('idle');
     setIsTeacherSpeaking(false);
     setIsHttpSending(false);
-  }, [cleanupMicResources, clearWsWatchdog, stopQueuedPlayback, updateConnectionState]);
+  }, [
+    cleanupMicResources,
+    clearWsWatchdog,
+    flushStreamingTurn,
+    stopQueuedPlayback,
+    updateConnectionState,
+  ]);
 
   const appendTranscript = useCallback(
     (role: 'child' | 'teacher', delta: string, replaceLastChunked: boolean = true) => {
       const clean = delta.trim();
       if (!clean) return;
 
-      setTranscripts((prev) => {
-        const last = prev[prev.length - 1];
-        if (replaceLastChunked && last && last.role === role) {
-          const separator =
-            last.text.endsWith(' ') || clean.startsWith(' ') || /^[.,!?]/.test(clean)
-              ? ''
-              : ' ';
-          const updated = {
-            ...last,
-            text: `${last.text}${separator}${clean}`.trim(),
-          };
-          const next = [...prev.slice(0, -1), updated];
-          transcriptsRef.current = next;
-          return next;
-        }
+      if (!replaceLastChunked) {
+        flushStreamingTurn();
+        const committed: TeacherChatMessage = {
+          id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          profileId,
+          role,
+          text: clean,
+          timestamp: new Date().toISOString(),
+        };
+        onAppendChatMessage(committed);
+        return;
+      }
 
-        const next = [
-          ...prev.slice(-11),
-          {
-            id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            role,
-            text: clean,
-          },
-        ];
-        transcriptsRef.current = next;
-        return next;
-      });
+      const currentDraft = streamingTurnRef.current;
+      if (currentDraft && currentDraft.role === role) {
+        const separator =
+          currentDraft.text.endsWith(' ') ||
+          clean.startsWith(' ') ||
+          /^[.,!?]/.test(clean)
+            ? ''
+            : ' ';
+        const updated: StreamingTurnDraft = {
+          ...currentDraft,
+          text: `${currentDraft.text}${separator}${clean}`.trim(),
+        };
+        streamingTurnRef.current = updated;
+        setStreamingTurn(updated);
+        return;
+      }
+
+      if (currentDraft && currentDraft.role !== role) {
+        flushStreamingTurn();
+      }
+
+      const nextDraft: StreamingTurnDraft = {
+        id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role,
+        text: clean,
+        timestamp: new Date().toISOString(),
+      };
+      streamingTurnRef.current = nextDraft;
+      setStreamingTurn(nextDraft);
     },
-    []
+    [flushStreamingTurn, onAppendChatMessage, profileId]
   );
 
   const scheduleOutputAudioChunk = useCallback(
@@ -599,10 +714,12 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
         text?: string;
         audioBase64Pcm16k?: string;
       },
-      seq: number
+      seq: number,
+      historySnapshot?: TeacherChatMessage[]
     ) => {
       setIsHttpSending(true);
       try {
+        const sourceHistory = (historySnapshot ?? displayedMessagesRef.current).slice(-14);
         const response = await fetch('/api/live-turn', {
           method: 'POST',
           credentials: 'same-origin',
@@ -611,9 +728,10 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
           },
           body: JSON.stringify({
             ...payload,
-            history: transcriptsRef.current.slice(-6).map((item) => ({
+            history: sourceHistory.map((item) => ({
               role: item.role,
               text: item.text,
+              timestamp: item.timestamp,
             })),
             childName,
             screenContext: buildScreenContextDescription(currentScreen, currentPhase),
@@ -704,13 +822,14 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
       disconnectLiveSession();
 
       const seq = sessionSeqRef.current;
+      const historySnapshot = chatHistoryRef.current.slice(-14);
+      const hasExistingHistory = historySnapshot.length > 0;
+
       transportModeRef.current = 'ws';
       wsReadyRef.current = false;
 
       setTransportMode('ws');
       setErrorMessage('');
-      setTranscripts([]);
-      transcriptsRef.current = [];
       updateConnectionState('connecting');
       setIsMicMuted(false);
       isMicMutedRef.current = false;
@@ -741,6 +860,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
         const query = new URLSearchParams({
           voiceName: preferredVoice,
           context: screenContext,
+          deferStart: '1',
         });
         if (childName) {
           query.set('childName', childName);
@@ -750,7 +870,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
         try {
           ws = new WebSocket(`${protocol}//${window.location.host}/ws/live?${query.toString()}`);
         } catch {
-          await switchToHttpLiveMode(seq, true);
+          await switchToHttpLiveMode(seq, !hasExistingHistory);
           return;
         }
 
@@ -760,13 +880,26 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
         wsWatchdogRef.current = window.setTimeout(() => {
           if (sessionSeqRef.current !== seq) return;
           if (!wsReadyRef.current) {
-            void switchToHttpLiveMode(seq, true);
+            void switchToHttpLiveMode(seq, !hasExistingHistory);
           }
         }, 3800);
 
         ws.onopen = () => {
           if (wsRef.current !== ws || sessionSeqRef.current !== seq) return;
-          // Aguarda evento 'ready' do servidor antes de desarmar watchdog
+          ws.send(
+            JSON.stringify({
+              type: 'start',
+              childName,
+              screenContext,
+              voiceName: preferredVoice,
+              history: historySnapshot.map((item) => ({
+                role: item.role,
+                text: item.text,
+                timestamp: item.timestamp,
+              })),
+              skipGreeting: hasExistingHistory,
+            })
+          );
         };
 
         ws.onmessage = (event) => {
@@ -809,14 +942,21 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
               return;
             }
 
+            if (payload.type === 'turnComplete') {
+              flushStreamingTurn();
+              return;
+            }
+
             if (payload.type === 'interrupted') {
+              flushStreamingTurn();
               stopQueuedPlayback();
               return;
             }
 
             if (payload.type === 'error') {
+              flushStreamingTurn();
               if (!wsReadyRef.current) {
-                void switchToHttpLiveMode(seq, true);
+                void switchToHttpLiveMode(seq, !hasExistingHistory);
               } else {
                 setErrorMessage(
                   payload.message || 'Erro na conexão de voz com a Professora Bia.'
@@ -826,6 +966,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
             }
 
             if (payload.type === 'closed') {
+              flushStreamingTurn();
               setIsTeacherSpeaking(false);
             }
           } catch {
@@ -837,7 +978,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
           if (wsRef.current !== ws || sessionSeqRef.current !== seq) return;
           if (!wsReadyRef.current) {
             // Em mobile/proxies onde WSS falha, alterna silenciosamente para HTTP Live (Kore)
-            void switchToHttpLiveMode(seq, true);
+            void switchToHttpLiveMode(seq, !hasExistingHistory);
           } else {
             void switchToHttpLiveMode(seq, false);
           }
@@ -845,14 +986,15 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
 
         ws.onclose = () => {
           if (wsRef.current !== ws || sessionSeqRef.current !== seq) return;
+          flushStreamingTurn();
           if (!wsReadyRef.current) {
-            void switchToHttpLiveMode(seq, true);
+            void switchToHttpLiveMode(seq, !hasExistingHistory);
           } else {
             setIsTeacherSpeaking(false);
           }
         };
       } catch {
-        await switchToHttpLiveMode(seq, true);
+        await switchToHttpLiveMode(seq, !hasExistingHistory);
       }
     },
     [
@@ -862,6 +1004,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
       currentPhase,
       currentScreen,
       disconnectLiveSession,
+      flushStreamingTurn,
       scheduleOutputAudioChunk,
       setupMicrophonePipeline,
       stopQueuedPlayback,
@@ -883,10 +1026,35 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
     );
   }, [connectionState, transportMode, currentScreen, currentPhase]);
 
-  // Rola transcrições para o final automaticamente
+  // Ao abrir o chat ou trocar de perfil, conecta se necessário e rola para a mensagem mais recente
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [transcripts]);
+    const justOpened = isOpen && !prevIsOpenRef.current;
+    prevIsOpenRef.current = isOpen;
+
+    if (!isOpen) return;
+
+    if (justOpened && connectionStateRef.current === 'idle') {
+      void startLiveSession();
+    }
+
+    const frameId = window.requestAnimationFrame(() => {
+      scrollToLatestMessage('auto');
+    });
+    const timerId = window.setTimeout(() => {
+      scrollToLatestMessage('auto');
+    }, 260);
+
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      window.clearTimeout(timerId);
+    };
+  }, [isOpen, scrollToLatestMessage, startLiveSession]);
+
+  // Rola transcrições para o final automaticamente sempre que novas mensagens chegam
+  useEffect(() => {
+    if (!isOpen) return;
+    scrollToLatestMessage('smooth');
+  }, [isOpen, displayedMessages, scrollToLatestMessage]);
 
   // Limpa sessão ao desmontar componente
   useEffect(() => {
@@ -907,6 +1075,8 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
     playPopSound();
     setTextInput('');
 
+    const historyBeforeTurn = displayedMessagesRef.current.slice(-14);
+
     if (
       transportModeRef.current === 'ws' &&
       wsRef.current &&
@@ -919,11 +1089,15 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
 
     if (transportModeRef.current === 'http' && connectionState === 'connected') {
       appendTranscript('child', clean, false);
-      void callHttpLiveTurn({ action: 'text', text: clean }, sessionSeqRef.current);
+      void callHttpLiveTurn(
+        { action: 'text', text: clean },
+        sessionSeqRef.current,
+        historyBeforeTurn
+      );
       return;
     }
 
-    // Caso a sessão ainda esteja fechada/ociosa, inicia em modo HTTP Live e envia a pergunta
+    // Caso a sessão ainda esteja fechada/ociosa, inicia em modo HTTP Live e envia a pergunta com histórico prévio
     stopSpeaking();
     disconnectLiveSession();
     const seq = sessionSeqRef.current;
@@ -931,7 +1105,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
     setTransportMode('http');
     updateConnectionState('connected');
     appendTranscript('child', clean, false);
-    void callHttpLiveTurn({ action: 'text', text: clean }, seq);
+    void callHttpLiveTurn({ action: 'text', text: clean }, seq, historyBeforeTurn);
   };
 
   const handleToggleHttpRecording = async () => {
@@ -992,7 +1166,6 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
           onClick={() => {
             playPopSound();
             onOpen();
-            void startLiveSession();
           }}
           className="fixed bottom-5 right-5 z-40 flex items-center gap-2.5 rounded-full bg-gradient-to-r from-rose-500 via-pink-500 to-amber-500 px-5 py-3.5 text-sm font-black text-white shadow-[0_6px_0_#be123c,0_12px_24px_rgba(244,63,94,0.35)] hover:brightness-105 active:translate-y-1 transition-all cursor-pointer"
           title="Conversar por voz em tempo real com a Professora Bia"
@@ -1087,9 +1260,12 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
                 </div>
               )}
 
-              {/* Área de transcrições em tempo real */}
-              <div className="h-44 overflow-y-auto rounded-2xl border-2 border-amber-100 bg-white p-3 space-y-2.5 shadow-inner">
-                {transcripts.length === 0 ? (
+              {/* Área de transcrições em tempo real (com histórico persistido por perfil) */}
+              <div
+                ref={transcriptContainerRef}
+                className="h-48 overflow-y-auto rounded-2xl border-2 border-amber-100 bg-white p-3 space-y-2.5 shadow-inner"
+              >
+                {displayedMessages.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-center px-3 text-slate-500">
                     {connectionState === 'connecting' || isHttpSending ? (
                       <>
@@ -1108,24 +1284,38 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({
                     )}
                   </div>
                 ) : (
-                  transcripts.map((item) => (
-                    <div
-                      key={item.id}
-                      className={`flex ${
-                        item.role === 'child' ? 'justify-end' : 'justify-start'
-                      }`}
-                    >
+                  displayedMessages.map((item) => {
+                    const formattedTime = formatChatTimestamp(item.timestamp);
+                    return (
                       <div
-                        className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-xs font-bold leading-relaxed ${
-                          item.role === 'child'
-                            ? 'bg-blue-500 text-white rounded-br-sm'
-                            : 'bg-rose-50 border border-rose-200 text-rose-950 rounded-bl-sm'
+                        key={item.id}
+                        className={`flex ${
+                          item.role === 'child' ? 'justify-end' : 'justify-start'
                         }`}
                       >
-                        {item.text}
+                        <div
+                          className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-xs font-bold leading-relaxed ${
+                            item.role === 'child'
+                              ? 'bg-blue-500 text-white rounded-br-sm'
+                              : 'bg-rose-50 border border-rose-200 text-rose-950 rounded-bl-sm'
+                          }`}
+                        >
+                          <p>{item.text}</p>
+                          {formattedTime && (
+                            <span
+                              className={`block mt-1 text-[10px] font-semibold tabular-nums ${
+                                item.role === 'child'
+                                  ? 'text-blue-100 text-right'
+                                  : 'text-rose-500/80 text-left'
+                              }`}
+                            >
+                              {formattedTime}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
                 <div ref={transcriptEndRef} />
               </div>
