@@ -910,7 +910,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   )}
                 </div>
 
-                <div className="grid grid-cols-4 sm:grid-cols-4 gap-2.5">
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
                   {AVATAR_OPTIONS.map((avatar) => {
                     const isSelected = selectedAvatarId === avatar.id && !customPhotoUrl;
                     return (

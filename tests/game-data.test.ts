@@ -18,6 +18,7 @@ import {
   isPrimeiroAnoAgeGroup,
   createInitialLevelsForCycle,
   createBlankMedals,
+  AVATAR_OPTIONS,
 } from '../lib/game-data';
 import { buildPrimeiroAnoUnlockSpeech } from '../lib/sound';
 import { isPhonemeAnswerCorrect, normalizePhonemeString } from '../lib/utils';
@@ -231,6 +232,19 @@ test('Cadastro que já inicia no 1º Ano Fundamental não traz histórico conclu
   assert.equal(reconciledFromSaved[0].phases[0].status, 'locked');
   assert.equal(reconciledFromSaved[0].phases[1].status, 'locked');
   assert.equal(reconciledFromSaved[3].phases[0].status, 'current');
+});
+
+test('AVATAR_OPTIONS inclui as opções de Unicórnio e Bola', () => {
+  const unicorn = AVATAR_OPTIONS.find((a) => a.id === 'unicorn');
+  const ball = AVATAR_OPTIONS.find((a) => a.id === 'ball');
+
+  assert.ok(unicorn);
+  assert.equal(unicorn.emoji, '🦄');
+  assert.equal(unicorn.name, 'Unicórnio');
+
+  assert.ok(ball);
+  assert.equal(ball.emoji, '⚽');
+  assert.equal(ball.name, 'Bola');
 });
 
 

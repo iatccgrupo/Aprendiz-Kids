@@ -22,6 +22,8 @@ export const AVATAR_OPTIONS = [
   { id: 'dino', name: 'Dino', desc: 'O Dinossauro Brincalhão', emoji: '🦕', color: 'bg-emerald-100 border-emerald-400' },
   { id: 'cat', name: 'Mia', desc: 'A Gatinha Esperta', emoji: '🐱', color: 'bg-pink-100 border-pink-400' },
   { id: 'dolphin', name: 'Fred', desc: 'O Golfinho Saltador', emoji: '🐬', color: 'bg-cyan-100 border-cyan-400' },
+  { id: 'unicorn', name: 'Unicórnio', desc: 'O Unicórnio Mágico', emoji: '🦄', color: 'bg-purple-100 border-purple-400' },
+  { id: 'ball', name: 'Bola', desc: 'A Bola Campeã', emoji: '⚽', color: 'bg-lime-100 border-lime-400' },
 ];
 
 /**
